@@ -666,7 +666,7 @@ HTML_TEMPLATE = """
                 <div class="mb-2">
                     <i class="fa-solid fa-cloud-arrow-up fa-3x" style="color: #4f46e5;"></i>
                 </div>
-                <h5 class="fw-bold text-dark mb-1">CDR এক্সেল / সিএসভি ফাইল আপলোড করুন</h5>
+                <h5 class="fw-bold text-dark mb-1">CDR এক্সেল / ফাইল আপলোড করুন</h5>
                 <p class="text-muted small mb-3">ক্লিক করে আপনার ফরেনসিক CDR ফাইল (.xlsx / .xls / .csv) নির্বাচন করুন</p>
                 <input type="file" id="fileInput" accept=".xlsx, .xls, .csv" style="display:none;" onchange="uploadFile()">
                 <button type="button" class="btn btn-primary px-4 rounded-pill fw-bold shadow-sm"><i class="fa-solid fa-upload me-1"></i> ফাইল সিলেক্ট করুন</button>
