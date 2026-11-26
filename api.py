@@ -27,6 +27,8 @@ ALLOWED_EXTENSIONS = {".csv", ".xlsx", ".xls"}
 
 app.state.session_secret_configured = bool(os.getenv("SESSION_SECRET"))
 
+INVALID_TOKENS = {"", "nan", "nat", "none", "null", "n/a", "na", "-"}
+
 
 def valid_session(token: Optional[str]) -> bool:
     if not token:
@@ -43,15 +45,16 @@ def normalize_col(value):
 
 
 def find_col(columns, candidates):
-    normalized = {normalize_col(c): c for c in columns}
+    normalized = {normalize_col(c): c for c in columns if normalize_col(c)}
     for candidate in candidates:
         key = normalize_col(candidate)
-        if key in normalized:
+        if key and key in normalized:
             return normalized[key]
-    # Cautious fallback: avoid matching generic words such as "time" too early.
+
+    blocked_substrings = {"time", "date", "number", "party", "type", "id", "code"}
     for candidate in candidates:
         key = normalize_col(candidate)
-        if len(key) >= 5:
+        if len(key) >= 5 and key not in blocked_substrings:
             for norm, original in normalized.items():
                 if key in norm:
                     return original
@@ -59,89 +62,149 @@ def find_col(columns, candidates):
 
 
 def header_score(columns):
-    names = {normalize_col(c) for c in columns}
+    names = {normalize_col(c) for c in columns if normalize_col(c)}
     groups = [
-        {"start", "startdttime", "startdatetime", "starttime", "datetime", "calldatetime", "timestamp"},
-        {"calldate", "date", "startdate", "eventdate"},
-        {"calltime", "time", "timeonly", "eventtime"},
-        {"bparty", "bpartya", "callednumber", "calledparty", "dialednumber", "otherparty"},
-        {"duration", "durationsec", "callduration", "dur", "talktime"},
-        {"lac", "lacstarta", "cellid", "ci", "cgi", "imei", "imsi"}
+        {
+            "start", "startdttime", "startdatetime", "startdatetime1",
+            "starttime", "start_time", "datetime", "calldatetime",
+            "timestamp", "eventtimestamp", "callstarttime"
+        },
+        {"calldate", "date", "startdate", "eventdate", "transactiondate", "callingdate"},
+        {"calltime", "time", "timeonly", "startclock", "eventclock", "callingtime"},
+        {"bparty", "bpartya", "callednumber", "calledparty", "dialednumber", "otherparty", "destinationnumber"},
+        {"duration", "durationsec", "callduration", "dur", "talktime", "holdingtime"},
+        {"lac", "lacstarta", "cellid", "ci", "cistarta", "cgi", "imei", "imsi", "imsia"}
     ]
-    score = sum(1 for group in groups if names.intersection(group))
-    return score
+    return sum(1 for group in groups if names.intersection(group))
 
 
 def read_uploaded_data(contents: bytes, ext: str) -> pd.DataFrame:
     candidates = []
     errors = []
-    for skiprows in range(0, 6):
+    for skiprows in range(0, 8):
         try:
             if ext == ".csv":
                 frame = None
                 for encoding in ("utf-8-sig", "utf-8", "cp1252", "latin1"):
                     try:
-                        frame = pd.read_csv(io.BytesIO(contents), encoding=encoding,
-                                            sep=None, engine="python",
-                                            skiprows=skiprows)
+                        frame = pd.read_csv(
+                            io.BytesIO(contents),
+                            encoding=encoding,
+                            sep=None,
+                            engine="python",
+                            skiprows=skiprows,
+                            dtype=str
+                        )
                         break
                     except (UnicodeDecodeError, pd.errors.ParserError, ValueError) as exc:
                         errors.append(str(exc))
                 if frame is None:
                     continue
             elif ext in {".xlsx", ".xls"}:
-                frame = pd.read_excel(io.BytesIO(contents), sheet_name=0, skiprows=skiprows)
+                frame = pd.read_excel(
+                    io.BytesIO(contents),
+                    sheet_name=0,
+                    skiprows=skiprows,
+                    dtype=object
+                )
             else:
                 raise ValueError("শুধু CSV, XLSX অথবা XLS ফাইল গ্রহণযোগ্য।")
+
             if frame is not None and not frame.empty:
+                frame = frame.dropna(axis=1, how="all").dropna(axis=0, how="all")
+                if frame.empty:
+                    continue
                 frame.columns = [str(c).replace("\ufeff", "").strip() for c in frame.columns]
                 score = header_score(frame.columns)
                 candidates.append((score, -skiprows, frame))
         except ImportError as exc:
             if ext == ".xls":
-                raise ValueError("পুরোনো .xls ফাইল পড়তে xlrd প্যাকেজ প্রয়োজন। requirements.txt আপডেট করে পুনরায় Deploy করুন।") from exc
+                raise ValueError(
+                    "পুরোনো .xls ফাইল পড়তে xlrd প্যাকেজ প্রয়োজন। requirements.txt আপডেট করে পুনরায় Deploy করুন।"
+                ) from exc
             raise
         except Exception as exc:
             errors.append(str(exc))
+
     if not candidates:
-        raise ValueError("ফাইলের হেডার বা ডেটা পড়া যায়নি। " + (errors[-1] if errors else ""))
-    # Prefer the strongest header match; ties prefer the first row as header.
+        raise ValueError("ফাইলের হেডার বা ডেটা পড়া যায়নি। " + (errors[-1] if errors else ""))
+
     score, _, selected = max(candidates, key=lambda item: (item[0], item[1]))
     if score < 1:
-        raise ValueError("CDR-এর প্রয়োজনীয় কলাম শনাক্ত করা যায়নি। ফাইলের প্রথম ৬টি সারিতে হেডার আছে কি না পরীক্ষা করুন।")
-    return selected
+        raise ValueError("CDR-এর প্রয়োজনীয় কলাম শনাক্ত করা যায়নি। ফাইলের প্রথম ৮টি সারিতে হেডার আছে কি না পরীক্ষা করুন।")
+    return selected.reset_index(drop=True)
+
+
+def _parse_digit_timestamp(digits: str):
+    """Parse 8, 14, or 15+ digit YYYYMMDDHHMMSS... strings safely."""
+    digits = re.sub(r"\D", "", str(digits or ""))
+    if len(digits) >= 14:
+        ts14 = digits[:14]
+        dt = pd.to_datetime(ts14, format="%Y%m%d%H%M%S", errors="coerce")
+        if pd.notna(dt):
+            return pd.Timestamp(dt)
+    if len(digits) == 8:
+        dt = pd.to_datetime(digits, format="%Y%m%d", errors="coerce")
+        if pd.notna(dt):
+            return pd.Timestamp(dt)
+    return pd.NaT
 
 
 def parse_dt(value):
-    if pd.isna(value):
+    if value is None or (isinstance(value, float) and pd.isna(value)):
         return pd.NaT
+    try:
+        if pd.isna(value):
+            return pd.NaT
+    except (TypeError, ValueError):
+        pass
+
     if isinstance(value, (pd.Timestamp, datetime)):
         dt = pd.to_datetime(value, errors="coerce")
     elif isinstance(value, (int, float)) and not isinstance(value, bool):
         number = float(value)
         if number <= 0:
             return pd.NaT
-        digits = str(int(number)) if number.is_integer() else ""
-        if len(digits) == 14:
-            dt = pd.to_datetime(digits, format="%Y%m%d%H%M%S", errors="coerce")
-        elif number.is_integer() and 20000 <= number <= 80000:
-            dt = pd.to_datetime(number, unit="D", origin="1899-12-30", errors="coerce")
+        if number.is_integer():
+            int_val = int(number)
+            digits = str(int_val)
+            if len(digits) >= 14:
+                dt = _parse_digit_timestamp(digits)
+            elif len(digits) == 8:
+                dt = pd.to_datetime(digits, format="%Y%m%d", errors="coerce")
+            elif 20000 <= int_val <= 80000:
+                dt = pd.to_datetime(int_val, unit="D", origin="1899-12-30", errors="coerce")
+            else:
+                return pd.NaT
         else:
-            return pd.NaT
+            if 20000 <= number <= 80000:
+                dt = pd.to_datetime(number, unit="D", origin="1899-12-30", errors="coerce")
+            else:
+                return pd.NaT
     else:
         raw = str(value).strip()
-        if not raw or raw.lower() in {"nan", "nat", "none", "null", "0", "0.0"}:
+        if not raw or raw.lower() in INVALID_TOKENS or raw in {"0", "0.0"}:
             return pd.NaT
-        raw = re.sub(r"\.0$", "", raw)
-        if re.fullmatch(r"\d{14}", raw):
-            dt = pd.to_datetime(raw, format="%Y%m%d%H%M%S", errors="coerce")
-        elif re.fullmatch(r"\d{8}", raw):
-            dt = pd.to_datetime(raw, format="%Y%m%d", errors="coerce")
-        elif re.fullmatch(r"\d{4,6}(?:\.\d+)?", raw):
+
+        if re.fullmatch(r"\d+(?:\.\d+)?[eE][+-]?\d+", raw):
             try:
-                serial = float(raw)
-                dt = (pd.to_datetime(serial, unit="D", origin="1899-12-30", errors="coerce")
-                      if 20000 <= serial <= 80000 else pd.NaT)
+                raw = format(int(float(raw)), "d")
+            except (ValueError, OverflowError):
+                return pd.NaT
+
+        cleaned_num = re.sub(r"\.0$", "", raw)
+        if re.fullmatch(r"\d{14,}", cleaned_num):
+            dt = _parse_digit_timestamp(cleaned_num)
+        elif re.fullmatch(r"\d{8}", cleaned_num):
+            dt = pd.to_datetime(cleaned_num, format="%Y%m%d", errors="coerce")
+        elif re.fullmatch(r"\d{4,6}(?:\.\d+)?", cleaned_num):
+            try:
+                serial = float(cleaned_num)
+                dt = (
+                    pd.to_datetime(serial, unit="D", origin="1899-12-30", errors="coerce")
+                    if 20000 <= serial <= 80000
+                    else pd.NaT
+                )
             except (ValueError, OverflowError):
                 dt = pd.NaT
         else:
@@ -149,6 +212,7 @@ def parse_dt(value):
                 dt = pd.to_datetime(raw, errors="coerce", dayfirst=True, format="mixed")
             except (TypeError, ValueError):
                 dt = pd.to_datetime(raw, errors="coerce", dayfirst=True)
+
     if pd.isna(dt):
         return pd.NaT
     dt = pd.Timestamp(dt)
@@ -157,14 +221,21 @@ def parse_dt(value):
 
 def parse_date_time(date_value, time_value=None):
     date_dt = parse_dt(date_value)
-    if pd.isna(date_dt) or time_value is None or pd.isna(time_value):
+    if pd.isna(date_dt) or time_value is None:
         return date_dt
-    # Do not append a time if the date cell already contains a non-midnight time.
+    try:
+        if pd.isna(time_value):
+            return date_dt
+    except (TypeError, ValueError):
+        pass
+
     if date_dt.hour or date_dt.minute or date_dt.second:
         return date_dt
+
     raw_time = str(time_value).strip()
-    if not raw_time or raw_time.lower() in {"nan", "none", "null", "nat"}:
+    if not raw_time or raw_time.lower() in INVALID_TOKENS:
         return date_dt
+
     try:
         fraction = float(raw_time)
         if 0 <= fraction < 1 and re.fullmatch(r"\d+(?:\.\d+)?", raw_time):
@@ -174,16 +245,22 @@ def parse_date_time(date_value, time_value=None):
             raw_time = f"{hh % 24:02d}:{mm:02d}:{ss:02d}"
     except ValueError:
         pass
-    combined = pd.to_datetime(f"{date_dt.strftime('%Y-%m-%d')} {raw_time}",
-                              errors="coerce")
+
+    combined = pd.to_datetime(f"{date_dt.strftime('%Y-%m-%d')} {raw_time}", errors="coerce")
     return combined if not pd.isna(combined) else date_dt
 
 
 def clean_number(value):
-    if pd.isna(value):
+    if value is None:
         return None
+    try:
+        if pd.isna(value):
+            return None
+    except (TypeError, ValueError):
+        pass
+
     raw = str(value).strip()
-    if not raw or raw.lower() in {"nan", "none", "null"}:
+    if not raw or raw.lower() in INVALID_TOKENS:
         return None
     if re.fullmatch(r"\d+\.0", raw):
         raw = raw[:-2]
@@ -203,10 +280,16 @@ def clean_number(value):
 
 
 def duration_seconds(value):
-    if pd.isna(value):
+    if value is None:
         return 0
+    try:
+        if pd.isna(value):
+            return 0
+    except (TypeError, ValueError):
+        pass
+
     raw = str(value).strip()
-    if not raw:
+    if not raw or raw.lower() in INVALID_TOKENS:
         return 0
     if ":" in raw:
         parts = raw.split(":")
@@ -234,8 +317,13 @@ def fmt_duration(seconds):
 
 
 def safe_scalar(value):
-    if pd.isna(value):
+    if value is None:
         return ""
+    try:
+        if pd.isna(value):
+            return ""
+    except (TypeError, ValueError):
+        pass
     if isinstance(value, (pd.Timestamp, datetime)):
         return value.isoformat()
     if hasattr(value, "item"):
@@ -246,11 +334,23 @@ def safe_scalar(value):
     return str(value)
 
 
+def valid_text(value):
+    if value is None:
+        return ""
+    try:
+        if pd.isna(value):
+            return ""
+    except (TypeError, ValueError):
+        pass
+    text = str(value).strip()
+    return "" if text.lower() in (INVALID_TOKENS | {"0"}) else text
+
+
 def process_cdr(contents: bytes, filename: str) -> dict:
     ext = os.path.splitext(filename.lower())[1]
     df = read_uploaded_data(contents, ext)
     if df is None or df.empty:
-        raise ValueError("ফাইলে কোনো ডেটা পাওয়া যায়নি।")
+        raise ValueError("ফাইলে কোনো ডেটা পাওয়া যায়নি।")
     df.columns = [str(c).replace("\ufeff", "").strip() for c in df.columns]
     source_row_count = int(len(df))
 
@@ -265,56 +365,51 @@ def process_cdr(contents: bytes, filename: str) -> dict:
     time_col = find_col(df.columns, [
         "CALL_TIME", "TIME_ONLY", "START_CLOCK", "EVENT_CLOCK", "CALLING_TIME", "START_TIME", "STARTTIME", "TIME"
     ])
-    # A START_TIME column that only contains clock time must be combined with date.
+
     full_dates = pd.Series([pd.NaT] * len(df), index=df.index, dtype="datetime64[ns]")
     if dt_col:
         parsed = df[dt_col].map(parse_dt)
-        if parsed.notna().any():
-            full_dates = pd.to_datetime(parsed, errors="coerce")
+        parsed_dt = pd.to_datetime(parsed, errors="coerce")
+        if parsed_dt.notna().any():
+            full_dates = parsed_dt
+
     if full_dates.isna().all() and date_col:
         full_dates = pd.to_datetime([
             parse_date_time(d, df[time_col].iloc[i] if time_col else None)
             for i, d in enumerate(df[date_col].tolist())
         ], errors="coerce")
+
     if full_dates.isna().all():
         sample_cols = ", ".join(map(str, df.columns[:30]))
-        raise ValueError("তারিখ/সময় কলাম শনাক্ত করা যায়নি। পাওয়া কলাম: " + sample_cols)
+        raise ValueError("তারিখ/সময় কলাম শনাক্ত করা যায়নি। পাওয়া কলাম: " + sample_cols)
 
     b_col = find_col(df.columns, [
         "B_PARTY", "BPARTY", "CALLED_NUMBER", "CALLED_PARTY", "DIALED_NUMBER",
         "OTHER_PARTY", "DESTINATION_NUMBER", "MSISDN_B", "CALLED", "TO"
     ])
-    # Explicitly avoid treating generic "number" as B-party when A-party is also present.
     if b_col is None:
         b_col = find_col(df.columns, ["DESTINATION", "DIALED", "OTHER_PARTY_NUMBER"])
     a_col = find_col(df.columns, ["A_PARTY", "APARTY", "CALLING_NUMBER", "ORIGINATING_NUMBER"])
     dur_col = find_col(df.columns, ["DURATION_SEC", "CALL_DURATION", "DURATION", "DUR", "TALK_TIME", "HOLDING_TIME"])
     type_col = find_col(df.columns, ["CALL_TYPE", "USAGE_TYPE", "SERVICE_TYPE", "EVENT_TYPE", "TYPE"])
-    imsi_col = find_col(df.columns, ["IMSI", "CALLING_IMSI"])
+    imsi_col = find_col(df.columns, ["IMSI", "IMSIA", "CALLING_IMSI"])
     imei_col = find_col(df.columns, ["IMEI", "CALLING_IMEI"])
     address_col = find_col(df.columns, [
         "SITE_ADDRESS", "TOWER_ADDRESS", "ADDRESS", "SITE_NAME", "CELL_NAME",
         "LOCATION_DESCRIPTION", "ADDRESS_TEXT"
     ])
-    lac_col = find_col(df.columns, ["LAC_START_A", "LAC", "FIRST_LAC", "LAST_LAC", "LOCATION_AREA_CODE"])
-    ci_col = find_col(df.columns, ["CI_START_A", "CELL_ID", "CELLID", "CI", "CGI", "CELL_IDENTITY"])
+    lac_col = find_col(df.columns, ["LAC_START_A", "LACSTARTA", "LAC", "FIRST_LAC", "LAST_LAC", "LOCATION_AREA_CODE"])
+    ci_col = find_col(df.columns, ["CI_START_A", "CISTARTA", "CELL_ID", "CELLID", "CI", "CGI", "CELL_IDENTITY"])
 
     df["Full_DateTime"] = full_dates
     df["Call_Date"] = df["Full_DateTime"].dt.strftime("%Y-%m-%d").fillna("N/A")
     df["Call_Time"] = df["Full_DateTime"].dt.strftime("%H:%M:%S").fillna("N/A")
+    df["A_Party"] = df[a_col].map(clean_number) if a_col else None
     df["B_Party"] = df[b_col].map(clean_number) if b_col else None
     df["Duration_Sec"] = df[dur_col].map(duration_seconds) if dur_col else 0
     df["Duration_Formatted"] = df["Duration_Sec"].map(fmt_duration)
-
-    # An address is displayed only when the source CDR explicitly contains an address.
-    # LAC/Cell identifiers are not geographic coordinates and must never be presented as a location.
-    def valid_text(value):
-        if pd.isna(value):
-            return ""
-        text = str(value).strip()
-        return "" if text.lower() in {"", "nan", "none", "null", "nat", "0", "n/a", "-"} else text
-
     df["Location"] = df[address_col].map(valid_text) if address_col else ""
+
     def cell_ref(row):
         lac = valid_text(row[lac_col]) if lac_col else ""
         ci = valid_text(row[ci_col]) if ci_col else ""
@@ -324,6 +419,7 @@ def process_cdr(contents: bytes, filename: str) -> dict:
         if ci:
             parts.append("Cell ID: " + ci)
         return " | ".join(parts)
+
     df["Cell_Reference"] = df.apply(cell_ref, axis=1)
 
     def map_url(address):
@@ -332,6 +428,7 @@ def process_cdr(contents: bytes, filename: str) -> dict:
             return ""
         query = address if "bangladesh" in address.lower() else address + ", Bangladesh"
         return "https://www.google.com/maps/search/?api=1&query=" + urllib.parse.quote(query, safe="")
+
     df["Map_URL"] = df["Location"].map(map_url)
 
     if type_col:
@@ -341,9 +438,11 @@ def process_cdr(contents: bytes, filename: str) -> dict:
             df = df.loc[voice_mask].copy()
 
     valid_df = df[df["B_Party"].notna() & (df["B_Party"] != "")].copy()
-    night_df = df[df["Full_DateTime"].notna() &
-                  (df["Full_DateTime"].dt.hour >= 0) &
-                  (df["Full_DateTime"].dt.hour < 6)].copy()
+    night_df = df[
+        df["Full_DateTime"].notna()
+        & (df["Full_DateTime"].dt.hour >= 0)
+        & (df["Full_DateTime"].dt.hour < 6)
+    ].copy()
 
     top_count = [
         {"number": str(number), "count": int(count)}
@@ -352,8 +451,9 @@ def process_cdr(contents: bytes, filename: str) -> dict:
     top_duration = [
         {"number": str(number), "duration": fmt_duration(total)}
         for number, total in valid_df.groupby("B_Party")["Duration_Sec"].sum()
-            .sort_values(ascending=False).head(5).items()
+        .sort_values(ascending=False).head(5).items()
     ]
+
     loc_df = df[df["Location"].astype(str).str.len() > 0]
     top_locations = []
     if not loc_df.empty:
@@ -363,14 +463,19 @@ def process_cdr(contents: bytes, filename: str) -> dict:
 
     def records(frame):
         result = []
-        cols = ["B_Party", "Call_Date", "Call_Time", "Duration_Formatted",
-                "Duration_Sec", "Location", "Cell_Reference", "Map_URL"]
+        cols = [
+            "B_Party", "Call_Date", "Call_Time", "Duration_Formatted",
+            "Duration_Sec", "Location", "Cell_Reference", "Map_URL"
+        ]
         for _, row in frame.iterrows():
             result.append({col: safe_scalar(row.get(col, "")) for col in cols})
         return result
 
-    primary_imsi = valid_text(df[imsi_col].dropna().iloc[0]) if imsi_col and not df[imsi_col].dropna().empty else ""
-    primary_imei = valid_text(df[imei_col].dropna().iloc[0]) if imei_col and not df[imei_col].dropna().empty else ""
+    imsi_values = [valid_text(v) for v in df[imsi_col].tolist()] if imsi_col else []
+    imei_values = [valid_text(v) for v in df[imei_col].tolist()] if imei_col else []
+
+    primary_imsi = next((v for v in imsi_values if v), "")
+    primary_imei = next((v for v in imei_values if v), "")
     total_seconds = int(valid_df["Duration_Sec"].sum()) if not valid_df.empty else 0
 
     return {
@@ -388,11 +493,6 @@ def process_cdr(contents: bytes, filename: str) -> dict:
         "valid_datetime_rows": int(df["Full_DateTime"].notna().sum()),
         "invalid_datetime_rows": int(df["Full_DateTime"].isna().sum())
     }
-
-
-@app.get("/health")
-def health():
-    return {"status": "ok", "service": "CDR Intelligence API"}
 
 
 LOGIN_HTML = """
@@ -422,13 +522,13 @@ LOGIN_HTML = """
         </div>
         <h3 class="fw-bold text-dark mb-1">CDR সিকিউর পোর্টাল</h3>
         <p class="text-muted mb-4">লগইন করতে আপনার ইউজারনেম ও পাসওয়ার্ড দিন</p>
-        
+
         <form action="/login" method="POST">
             <div class="mb-3 text-start">
                 <label class="form-label fw-bold text-secondary">ইউজারনেম</label>
                 <input type="text" name="username" class="form-control rounded-pill px-3 py-2" required placeholder="ইউজারনেম দিন">
             </div>
-            
+
             <div class="mb-4 text-start">
                 <label class="form-label fw-bold text-secondary">পাসওয়ার্ড</label>
                 <div class="position-relative">
@@ -453,7 +553,6 @@ LOGIN_HTML = """
         togglePassword.addEventListener('click', function () {
             const type = passwordField.getAttribute('type') === 'password' ? 'text' : 'password';
             passwordField.setAttribute('type', type);
-            
             if (type === 'text') {
                 eyeIcon.classList.remove('fa-eye');
                 eyeIcon.classList.add('fa-eye-slash');
@@ -562,7 +661,6 @@ HTML_TEMPLATE = """
             <div class="workspace-chip"><i class="fa-solid fa-lock me-2"></i>লোকাল সেশন <span class="chip-dot"></span></div>
         </div>
 
-        <!-- Upload Box -->
         <div class="card p-4 mb-4 shadow-sm">
             <div class="upload-box" onclick="document.getElementById('fileInput').click()">
                 <div class="mb-2">
@@ -571,7 +669,7 @@ HTML_TEMPLATE = """
                 <h5 class="fw-bold text-dark mb-1">CDR এক্সেল / সিএসভি ফাইল আপলোড করুন</h5>
                 <p class="text-muted small mb-3">ক্লিক করে আপনার ফরেনসিক CDR ফাইল (.xlsx / .xls / .csv) নির্বাচন করুন</p>
                 <input type="file" id="fileInput" accept=".xlsx, .xls, .csv" style="display:none;" onchange="uploadFile()">
-                <button class="btn btn-primary px-4 rounded-pill fw-bold shadow-sm"><i class="fa-solid fa-upload me-1"></i> ফাইল সিলেক্ট করুন</button>
+                <button type="button" class="btn btn-primary px-4 rounded-pill fw-bold shadow-sm"><i class="fa-solid fa-upload me-1"></i> ফাইল সিলেক্ট করুন</button>
             </div>
             <div id="loading" class="text-center mt-3" style="display:none;">
                 <div class="spinner-border text-primary" role="status"></div>
@@ -579,9 +677,7 @@ HTML_TEMPLATE = """
             </div>
         </div>
 
-        <!-- Dashboard Result -->
         <div id="resultArea" style="display:none;">
-            <!-- Key Metrics -->
             <div class="row g-3 mb-4">
                 <div class="col-md-3">
                     <div class="card p-3 stat-card-blue">
@@ -598,7 +694,7 @@ HTML_TEMPLATE = """
                 <div class="col-md-3">
                     <div class="card p-3 stat-card-yellow">
                         <small class="text-muted fw-bold text-uppercase" style="font-size: 0.75rem;">IMSI / IMEI তথ্য</small>
-                        <h6 id="statImsi" class="text-dark fw-bold mb-0 mt-1" style="font-size: 0.78rem; word-break: break-all;">-</h6>
+                        <div id="statImsiImei" class="fw-bold mt-1 small text-dark"></div>
                     </div>
                 </div>
                 <div class="col-md-3">
@@ -609,299 +705,190 @@ HTML_TEMPLATE = """
                 </div>
             </div>
 
-            <!-- AI Investigation Chat Assistant -->
-            <div class="chat-box-container mb-4 p-4">
-                <h5 class="fw-bold text-dark mb-3"><i class="fa-solid fa-robot text-indigo me-2" style="color: #4f46e5;"></i>CDR AI ইনভেস্টিগেশন অ্যাসিস্ট্যান্ট</h5>
-                <div class="chat-messages rounded-3 mb-3" id="chatMessages">
-                    <div class="chat-bubble chat-ai">হ্যালো! আমি আপনার CDR ইনভেস্টিগেশন অ্যাসিস্ট্যান্ট। ফাইল আপলোড করার পর আমাকে যেকোনো প্রশ্ন করুন।</div>
+            <div class="row g-3 mb-4">
+                <div class="col-md-4">
+                    <div class="card p-3 h-100">
+                        <h6 class="fw-bold text-primary mb-3"><i class="fa-solid fa-phone-volume me-1"></i> সর্বোচ্চ কল (Top 5 Count)</h6>
+                        <ul id="topCountList" class="list-group list-group-flush small"></ul>
+                    </div>
+                </div>
+                <div class="col-md-4">
+                    <div class="card p-3 h-100">
+                        <h6 class="fw-bold text-success mb-3"><i class="fa-solid fa-clock me-1"></i> সর্বোচ্চ সময় (Top 5 Duration)</h6>
+                        <ul id="topDurationList" class="list-group list-group-flush small"></ul>
+                    </div>
+                </div>
+                <div class="col-md-4">
+                    <div class="card p-3 h-100">
+                        <h6 class="fw-bold text-danger mb-3"><i class="fa-solid fa-location-dot me-1"></i> প্রধান লোকেশন (Top 5)</h6>
+                        <ul id="topLocationList" class="list-group list-group-flush small"></ul>
+                    </div>
+                </div>
+            </div>
+
+            <div class="chat-box-container mb-4">
+                <h6 class="fw-bold text-primary mb-3"><i class="fa-solid fa-robot me-1"></i> CDR AI ইনভেস্টিগেশন অ্যাসিস্ট্যান্ট</h6>
+                <div id="chatMessages" class="chat-messages mb-3">
+                    <div class="chat-bubble chat-ai">নতুন CDR ফাইল সফলভাবে প্রসেস করা হয়েছে! এখন এই ফাইলের ডেটা সম্পর্কে আমাকে যেকোনো প্রশ্ন করতে পারেন।</div>
                 </div>
                 <div class="input-group">
-                    <input type="text" id="chatInput" class="form-control rounded-start-pill px-4" placeholder="এখানে বাংলায় প্রশ্ন লিখুন যেমন: রাতে কার সাথে কথা হয়েছে?..." onkeypress="if(event.key === 'Enter') sendChatQuery()">
-                    <button class="btn btn-primary px-4 rounded-end-pill fw-bold" onclick="sendChatQuery()"><i class="fa-solid fa-paper-plane me-1"></i> পাঠান</button>
+                    <input type="text" id="chatInput" class="form-control" placeholder="যেমন: রাতের কল কয়টি? বা নির্দিষ্ট নম্বর সম্পর্কে তথ্য দিন..." onkeydown="if(event.key==='Enter') askChat()">
+                    <button type="button" class="btn btn-primary px-4 fw-bold" onclick="askChat()"><i class="fa-solid fa-paper-plane me-1"></i> পাঠান</button>
                 </div>
             </div>
 
-            <!-- Custom Time Search & Filter Bar -->
-            <div class="card p-4 mb-4 bg-white border">
-                <h6 class="fw-bold text-dark mb-2"><i class="fa-solid fa-clock-rotate-left me-2" style="color: #4f46e5;"></i>নির্দিষ্ট সময় বা সেকেন্ড দিয়ে কল খুঁজুন (Custom Time Filter)</h6>
-                <div class="row g-2 mt-1">
+            <div class="card p-3 mb-4">
+                <div class="row g-2 align-items-end">
                     <div class="col-md-4">
-                        <input type="text" id="timeSearchInput" class="form-control rounded-pill px-3" placeholder="সময় লিখুন যেমন: 14:01:45 বা 02:00">
+                        <label class="form-label small">নম্বর বা লোকেশন খুঁজুন</label>
+                        <input type="text" id="searchInput" class="form-control" placeholder="নম্বর বা ঠিকানা লিখুন..." oninput="renderTable()">
+                    </div>
+                    <div class="col-md-3">
+                        <label class="form-label small">ফিল্টার ধরন</label>
+                        <select id="filterMode" class="form-select" onchange="renderTable()">
+                            <option value="all">সকল ভয়েস কল</option>
+                            <option value="night">শুধু নাইট কল (০০:০০ - ০৬:০০)</option>
+                        </select>
                     </div>
                     <div class="col-md-2">
-                        <button class="btn btn-primary w-100 rounded-pill fw-bold shadow-sm" onclick="filterByTime()"><i class="fa-solid fa-search me-1"></i> সার্চ করুন</button>
-                    </div>
-                    <div class="col-md-2">
-                        <button class="btn btn-outline-secondary w-100 rounded-pill fw-bold" onclick="resetTimeFilter()">রিসেট</button>
+                        <button type="button" class="btn btn-outline-secondary w-100" onclick="resetFilters()"><i class="fa-solid fa-rotate-left me-1"></i> রিসেট</button>
                     </div>
                 </div>
             </div>
 
-            <!-- Top Contacts & Location Analysis -->
-            <div class="row g-4 mb-4">
-                <div class="col-md-4">
-                    <div class="card p-4 h-100">
-                        <h5 class="fw-bold text-dark mb-3" style="font-size: 1.05rem;"><i class="fa-solid fa-address-book text-primary me-2"></i>সবচেয়ে বেশিবার যোগাযোগ</h5>
-                        <ul class="list-group list-group-flush" id="topCountList"></ul>
-                    </div>
-                </div>
-                <div class="col-md-4">
-                    <div class="card p-4 h-100">
-                        <h5 class="fw-bold text-dark mb-3" style="font-size: 1.05rem;"><i class="fa-solid fa-stopwatch text-success me-2"></i>সবচেয়ে দীর্ঘ সময় কথা</h5>
-                        <ul class="list-group list-group-flush" id="topDurationList"></ul>
-                    </div>
-                </div>
-                <div class="col-md-4">
-                    <div class="card p-4 h-100">
-                        <h5 class="fw-bold text-dark mb-3" style="font-size: 1.05rem;"><i class="fa-solid fa-location-dot text-danger me-2"></i>সবচেয়ে বেশি ব্যবহৃত লোকেশন</h5>
-                        <ul class="list-group list-group-flush" id="topLocationList"></ul>
-                    </div>
-                </div>
-            </div>
-
-            <!-- All Calls Table -->
-            <div class="card p-4 mb-4">
-                <h5 class="fw-bold text-dark mb-3"><i class="fa-solid fa-list-ul me-2" style="color: #4f46e5;"></i>কল রেকর্ড তালিকা ও গুগল ম্যাপ লিংক (<span id="tableTitleCount">সকল কল</span>)</h5>
-                <div class="table-responsive rounded-3 border" style="max-height: 480px;">
-                    <table class="table table-hover align-middle table-custom mb-0">
+            <div class="card p-3">
+                <div class="table-responsive">
+                    <table class="table table-bordered table-custom align-middle mb-0">
                         <thead>
                             <tr>
-                                <th style="width: 15%;">মোবাইল নম্বর</th>
-                                <th style="width: 15%;">তারিখ ও সময়</th>
-                                <th style="width: 12%;">কথা বলার সময়</th>
-                                <th style="width: 30%;">ঠিকানা (যদি থাকে)</th>
-                                <th style="width: 18%;">LAC / Cell ID</th>
-                                <th style="width: 12%;">ম্যাপ</th>
+                                <th>#</th>
+                                <th>B-Party</th>
+                                <th>তারিখ</th>
+                                <th>সময়</th>
+                                <th>সময়কাল</th>
+                                <th>লোকেশন / সেল তথ্য</th>
                             </tr>
                         </thead>
-                        <tbody id="callsTable"></tbody>
-                    </table>
-                </div>
-            </div>
-
-            <!-- Night Calls Detail Table -->
-            <div class="card p-4 mb-4">
-                <h5 class="fw-bold text-danger mb-4"><i class="fa-solid fa-moon me-2"></i>রাতের বেলার কল (০০:০০ - ০৬:০০) ও গুগল ম্যাপ লিংক</h5>
-                <div class="table-responsive rounded-3 border" style="max-height: 420px;">
-                    <table class="table table-hover align-middle table-custom mb-0">
-                        <thead>
-                            <tr>
-                                <th style="width: 15%; background-color: #991b1b !important; color:#fff !important;">মোবাইল নম্বর</th>
-                                <th style="width: 15%; background-color: #991b1b !important; color:#fff !important;">তারিখ ও সময়</th>
-                                <th style="width: 12%; background-color: #991b1b !important; color:#fff !important;">কথা বলার সময়</th>
-                                <th style="width: 30%; background-color: #991b1b !important; color:#fff !important;">ঠিকানা (যদি থাকে)</th>
-                                <th style="width: 18%; background-color: #991b1b !important; color:#fff !important;">LAC / Cell ID</th>
-                                <th style="width: 12%; background-color: #991b1b !important; color:#fff !important;">ম্যাপ</th>
-                            </tr>
-                        </thead>
-                        <tbody id="nightCallsTable"></tbody>
+                        <tbody id="callsTableBody"></tbody>
                     </table>
                 </div>
             </div>
         </div>
 
         <footer class="app-footer">
-            <div><strong>CDR Intelligence</strong> <span class="ms-2">ব্যক্তিগত বিশ্লেষণ কর্ম-সহায়ক ড্যাশবোর্ড</span></div>
-            <div class="footer-contact"><i class="fa-regular fa-user me-2"></i>নুর হোসেন · বাংলাদেশ পুলিশ সদস্য <span class="mx-2">|</span><i class="fa-solid fa-phone me-1"></i>{{CONTACT_NUMBER}}</div>
+            <div><strong>CDR Intelligence</strong> · Investigation Workspace</div>
+            <div>হেল্পলাইন: <strong>{{CONTACT_NUMBER}}</strong></div>
         </footer>
     </div>
 
     <script>
-        let globalData = null;
-        function escapeHtml(value) {
-            return String(value ?? '').replace(/[&<>"']/g, ch => ({
-                '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;'
-            }[ch]));
-        }
+        let currentCdrData = null;
 
         async function uploadFile() {
-            const fileInput = document.getElementById('fileInput');
-            if(!fileInput.files.length) return;
-
+            const input = document.getElementById('fileInput');
+            if (!input.files || !input.files.length) return;
             const formData = new FormData();
-            formData.append('file', fileInput.files[0]);
+            formData.append('file', input.files[0]);
 
             document.getElementById('loading').style.display = 'block';
-            document.getElementById('resultArea').style.display = 'none';
-
             try {
-                const response = await fetch('/analyze-cdr', { method: 'POST', body: formData });
-                const data = await response.json();
-                document.getElementById('loading').style.display = 'none';
-
-                if(response.status === 401) {
-                    window.location.href = "/";
+                const res = await fetch('/api/upload', { method: 'POST', body: formData });
+                const data = await res.json();
+                if (!res.ok) {
+                    alert(data.detail || data.error || 'ফাইল প্রসেস করতে সমস্যা হয়েছে।');
                     return;
                 }
-
-                if(response.ok) {
-                    globalData = data;
-                    const chatMessages = document.getElementById('chatMessages');
-                    chatMessages.innerHTML = `<div class="chat-bubble chat-ai">নতুন CDR ফাইল সফলভাবে প্রসেস করা হয়েছে! এখন এই ফাইলের ডেটা সম্পর্কে আমাকে যেকোনো প্রশ্ন করতে পারেন।</div>`;
-                    renderDashboard(data);
-                } else {
-                    alert("ভুল হয়েছে: " + (data.detail || "ফাইল প্রসেস করা যায়নি"));
-                }
-            } catch(err) {
+                currentCdrData = data;
+                renderDashboard(data);
+            } catch (err) {
+                alert('নেটওয়ার্ক বা সার্ভার ত্রুটি: ' + err.message);
+            } finally {
                 document.getElementById('loading').style.display = 'none';
-                alert("সার্ভারে সমস্যা হয়েছে!");
+                input.value = '';
             }
         }
 
         function renderDashboard(data) {
             document.getElementById('resultArea').style.display = 'block';
-            document.getElementById('statTotalCalls').innerText = data.total_calls;
-            document.getElementById('statTotalDuration').innerText = data.total_duration_formatted;
-            
-            let imsiText = "";
-            if(data.primary_imsi) imsiText += "IMSI: " + data.primary_imsi;
-            if(data.primary_imei) imsiText += (imsiText ? "<br>" : "") + "IMEI: " + data.primary_imei;
-            document.getElementById('statImsi').innerHTML = imsiText || "IMSI/IMEI পাওয়া যায়নি";
+            document.getElementById('statTotalCalls').textContent = data.total_calls ?? 0;
+            document.getElementById('statTotalDuration').textContent = data.total_duration_formatted || '0 সে.';
+            document.getElementById('statNightCalls').textContent = data.night_calls_count ?? 0;
+            document.getElementById('statImsiImei').innerHTML =
+                `<div>IMSI: ${data.primary_imsi || 'N/A'}</div><div>IMEI: ${data.primary_imei || 'N/A'}</div>`;
 
-            document.getElementById('statNightCalls').innerText = data.night_calls_count;
+            document.getElementById('topCountList').innerHTML = (data.top_by_count || [])
+                .map(item => `<li class="list-group-item d-flex justify-content-between"><span>${item.number}</span><strong>${item.count} কল</strong></li>`)
+                .join('') || '<li class="list-group-item text-muted">তথ্য নেই</li>';
 
-            const countList = document.getElementById('topCountList');
-            countList.innerHTML = '';
-            if(!data.top_by_count || data.top_by_count.length === 0) {
-                countList.innerHTML = '<li class="list-group-item text-muted">কোনো ডাটা নেই</li>';
-            } else {
-                data.top_by_count.forEach((item, index) => {
-                    countList.innerHTML += `<li class="list-group-item d-flex justify-content-between align-items-center py-2">
-                        <span><strong>#${index+1}</strong> ${escapeHtml(item.number)}</span>
-                        <span class="badge bg-primary rounded-pill px-2 py-1">${escapeHtml(item.count)} কল</span>
-                    </li>`;
-                });
-            }
+            document.getElementById('topDurationList').innerHTML = (data.top_by_duration || [])
+                .map(item => `<li class="list-group-item d-flex justify-content-between"><span>${item.number}</span><strong>${item.duration}</strong></li>`)
+                .join('') || '<li class="list-group-item text-muted">তথ্য নেই</li>';
 
-            const durList = document.getElementById('topDurationList');
-            durList.innerHTML = '';
-            if(!data.top_by_duration || data.top_by_duration.length === 0) {
-                durList.innerHTML = '<li class="list-group-item text-muted">কোনো ডাটা নেই</li>';
-            } else {
-                data.top_by_duration.forEach((item, index) => {
-                    durList.innerHTML += `<li class="list-group-item d-flex justify-content-between align-items-center py-2">
-                        <span><strong>#${index+1}</strong> ${escapeHtml(item.number)}</span>
-                        <span class="badge bg-success rounded-pill px-2 py-1">${escapeHtml(item.duration)}</span>
-                    </li>`;
-                });
-            }
+            document.getElementById('topLocationList').innerHTML = (data.top_locations || [])
+                .map(item => `<li class="list-group-item d-flex justify-content-between align-items-center"><span class="location-text">${item.location}</span>${item.map_url ? `<a href="${item.map_url}" target="_blank" class="btn btn-sm btn-outline-primary">ম্যাপ</a>` : ''}</li>`)
+                .join('') || '<li class="list-group-item text-muted">লোকেশন নেই</li>';
 
-            const locList = document.getElementById('topLocationList');
-            locList.innerHTML = '';
-            if(!data.top_locations || data.top_locations.length === 0) {
-                locList.innerHTML = '<li class="list-group-item text-muted">লোকেশন ডাটা পাওয়া যায়নি</li>';
-            } else {
-                data.top_locations.forEach((item, index) => {
-                    const mapBtn = item.map_url ? `<a href="${item.map_url}" target="_blank" class="btn btn-sm btn-outline-danger ms-2 rounded-pill px-2 py-0" title="ম্যাপে দেখুন"><i class="fa-solid fa-map-location-dot"></i></a>` : '';
-                    locList.innerHTML += `<li class="list-group-item d-flex justify-content-between align-items-start py-2">
-                        <div class="me-auto" style="font-size: 0.85rem; word-break: break-word;"><strong>#${index+1}</strong> ${escapeHtml(item.location)}</div>
-                        <div class="d-flex align-items-center ms-2">
-                            <span class="badge bg-secondary rounded-pill me-1">${escapeHtml(item.count)}</span>
-                            ${mapBtn}
-                        </div>
-                    </li>`;
-                });
-            }
-
-            fillTable('callsTable', data.all_calls_details);
-            fillTable('nightCallsTable', data.night_calls_details);
+            renderTable();
         }
 
-        function fillTable(tableId, records) {
-            const tbody = document.getElementById(tableId);
-            tbody.innerHTML = '';
-            if(!records || records.length === 0) {
-                tbody.innerHTML = '<tr><td colspan="6" class="text-center text-muted py-3">কোনো ডাটা পাওয়া যায়নি</td></tr>';
-                return;
-            }
-            records.forEach(item => {
-                const mapBtn = item.Map_URL ? `<a href="${escapeHtml(item.Map_URL)}" target="_blank" rel="noopener noreferrer" class="btn btn-sm btn-danger rounded-pill px-3 shadow-sm"><i class="fa-solid fa-map-location-dot me-1"></i>ম্যাপ</a>` : '-';
-                tbody.innerHTML += `<tr>
-                    <td><strong>${escapeHtml(item.B_Party || '-')}</strong></td>
-                    <td><span class="fw-semibold text-dark">${escapeHtml(item.Call_Date || '')}</span><br><small class="text-muted"><i class="fa-regular fa-clock me-1"></i>${escapeHtml(item.Call_Time || '')}</small></td>
-                    <td><span class="badge bg-success bg-opacity-10 text-success border border-success px-2 py-1">${escapeHtml(item.Duration_Formatted || '0 সে.')}</span></td>
-                    <td><div class="location-text">${escapeHtml(item.Location || 'ঠিকানা পাওয়া যায়নি')}</div></td>
-                    <td>${escapeHtml(item.Cell_Reference || '-')}</td>
-                    <td>${mapBtn}</td>
-                </tr>`;
-            });
-        }
-
-        function filterByTime() {
-            if(!globalData) return;
-            const query = document.getElementById('timeSearchInput').value.trim().toLowerCase();
-            if(!query) {
-                fillTable('callsTable', globalData.all_calls_details);
-                document.getElementById('tableTitleCount').innerText = "সকল কল";
-                return;
-            }
-
-            const filtered = globalData.all_calls_details.filter(item => {
-                return (item.Call_Time && item.Call_Time.toLowerCase().includes(query)) || 
-                       (item.Call_Date && item.Call_Date.toLowerCase().includes(query)) ||
-                       (item.B_Party && item.B_Party.toLowerCase().includes(query));
-            });
-
-            fillTable('callsTable', filtered);
-            document.getElementById('tableTitleCount').innerText = `ফিল্টার করা ফলাফল (${filtered.length}টি)`;
-        }
-
-        function resetTimeFilter() {
-            document.getElementById('timeSearchInput').value = '';
-            if(globalData) {
-                fillTable('callsTable', globalData.all_calls_details);
-                document.getElementById('tableTitleCount').innerText = "সকল কল";
-            }
-        }
-
-        function sendChatQuery() {
-            const input = document.getElementById('chatInput');
-            const query = input.value.trim();
-            if(!query) return;
-
-            const chatMessages = document.getElementById('chatMessages');
-            chatMessages.innerHTML += `<div class="chat-bubble chat-user shadow-sm">${escapeHtml(query)}</div>`;
-            input.value = '';
-            chatMessages.scrollTop = chatMessages.scrollHeight;
-
-            if(!globalData) {
-                setTimeout(() => {
-                    chatMessages.innerHTML += `<div class="chat-bubble chat-ai shadow-sm">দয়া করে প্রথমে একটি CDR এক্সেল ফাইল আপলোড করুন।</div>`;
-                    chatMessages.scrollTop = chatMessages.scrollHeight;
-                }, 500);
-                return;
-            }
-
-            let aiReply = "দুঃখিত, আপনার প্রশ্নটি বুঝতে পারিনি। নির্দিষ্ট কোনো মোবাইল নম্বর, সময় বা 'রাত' লিখে সার্চ করতে পারেন।";
-            const qLower = query.toLowerCase();
-
-            if(qLower.includes('রাত') || qLower.includes('night')) {
-                aiReply = `ফাইলে মোট ${globalData.night_calls_count}টি নাইট কল (রাত ১২টা থেকে সকাল ৬টা) পাওয়া গেছে।`;
-            } else if(qLower.includes('বেশি') || qLower.includes('most') || qLower.includes('top')) {
-                if(globalData.top_by_count.length > 0) {
-                    let topNum = globalData.top_by_count[0].number;
-                    let topCnt = globalData.top_by_count[0].count;
-                    aiReply = `সবচেয়ে বেশিবার যোগাযোগ করা হয়েছে ${topNum} নম্বরের সাথে (মোট ${topCnt} বার)।`;
-                }
-            } else if(qLower.includes('মোট') || qLower.includes('total')) {
-                aiReply = `এই CDR ফাইলে মোট ${globalData.total_calls}টি ভয়েস কল এবং মোট কথা বলার সময় ${globalData.total_duration_formatted}।`;
-            } else {
-                const matches = globalData.all_calls_details.filter(item => 
-                    (item.B_Party && item.B_Party.includes(query)) || 
-                    (item.Call_Time && item.Call_Time.includes(query)) ||
-                    (item.Call_Date && item.Call_Date.includes(query))
+        function renderTable() {
+            if (!currentCdrData) return;
+            const mode = document.getElementById('filterMode').value;
+            const q = (document.getElementById('searchInput').value || '').trim().toLowerCase();
+            let rows = mode === 'night' ? (currentCdrData.night_calls_details || []) : (currentCdrData.all_calls_details || []);
+            if (q) {
+                rows = rows.filter(r =>
+                    String(r.B_Party || '').toLowerCase().includes(q) ||
+                    String(r.Location || '').toLowerCase().includes(q) ||
+                    String(r.Cell_Reference || '').toLowerCase().includes(q)
                 );
-                if(matches.length > 0) {
-                    aiReply = `"${escapeHtml(query)}" এর সাথে মিলে যায় এমন ${matches.length}টি কল রেকর্ড পাওয়া গেছে। প্রথম রেকর্ডটি: নম্বর ${matches[0].B_Party}, তারিখ: ${matches[0].Call_Date}, সময়: ${matches[0].Call_Time}, লোকেশন: ${matches[0].Location}`;
-                } else {
-                    aiReply = `"${escapeHtml(query)}" সম্পর্কিত কোনো তথ্য ফাইলে পাওয়া যায়নি।`;
-                }
+            }
+            const tbody = document.getElementById('callsTableBody');
+            tbody.innerHTML = rows.slice(0, 500).map((r, idx) => {
+                const locInfo = [r.Location, r.Cell_Reference].filter(Boolean).join(' · ') || 'N/A';
+                const mapBtn = r.Map_URL ? ` <a href="${r.Map_URL}" target="_blank" class="ms-1 small text-primary">[ম্যাপ]</a>` : '';
+                return `<tr>
+                    <td>${idx + 1}</td>
+                    <td class="fw-bold">${r.B_Party || 'N/A'}</td>
+                    <td>${r.Call_Date || 'N/A'}</td>
+                    <td>${r.Call_Time || 'N/A'}</td>
+                    <td>${r.Duration_Formatted || '0 সে.'}</td>
+                    <td class="location-text">${locInfo}${mapBtn}</td>
+                </tr>`;
+            }).join('') || '<tr><td colspan="6" class="text-center text-muted">কোনো রেকর্ড পাওয়া যায়নি</td></tr>';
+        }
+
+        function resetFilters() {
+            document.getElementById('searchInput').value = '';
+            document.getElementById('filterMode').value = 'all';
+            renderTable();
+        }
+
+        function askChat() {
+            if (!currentCdrData) {
+                alert('আগে একটি CDR ফাইল আপলোড করুন।');
+                return;
+            }
+            const input = document.getElementById('chatInput');
+            const msg = input.value.trim();
+            if (!msg) return;
+            const box = document.getElementById('chatMessages');
+            box.innerHTML += `<div class="chat-bubble chat-user">${msg}</div>`;
+
+            const lower = msg.toLowerCase();
+            let reply = `মোট ভয়েস কল: ${currentCdrData.total_calls}, মোট সময়: ${currentCdrData.total_duration_formatted}, নাইট কল: ${currentCdrData.night_calls_count}।`;
+            const numMatch = msg.match(/01\d{9}|\d{5,15}/);
+            if (numMatch) {
+                const target = numMatch[0];
+                const matches = (currentCdrData.all_calls_details || []).filter(r => String(r.B_Party || '').includes(target));
+                reply = `${target} নম্বরের সাথে ${matches.length}টি কল রেকর্ড পাওয়া গেছে।`;
+            } else if (lower.includes('নাইট') || lower.includes('রাত') || lower.includes('night')) {
+                reply = `রাত ১২টা থেকে সকাল ৬টার মধ্যে মোট ${currentCdrData.night_calls_count}টি কল পাওয়া গেছে।`;
             }
 
-            setTimeout(() => {
-                chatMessages.innerHTML += `<div class="chat-bubble chat-ai shadow-sm">${escapeHtml(aiReply)}</div>`;
-                chatMessages.scrollTop = chatMessages.scrollHeight;
-            }, 500);
+            box.innerHTML += `<div class="chat-bubble chat-ai">${reply}</div>`;
+            box.scrollTop = box.scrollHeight;
+            input.value = '';
         }
     </script>
 </body>
@@ -909,62 +896,69 @@ HTML_TEMPLATE = """
 """
 
 
+@app.get("/health")
+def health():
+    return {"status": "ok", "service": "CDR Intelligence API"}
+
+
 @app.get("/", response_class=HTMLResponse)
-def home_dashboard(session: str = Cookie(default=None, alias=SESSION_COOKIE)):
-    if valid_session(session):
-        return HTML_TEMPLATE.replace("{{CONTACT_NUMBER}}", CONTACT_NUMBER)
-    return LOGIN_HTML
+def dashboard(cdr_session: Optional[str] = Cookie(default=None)):
+    if not valid_session(cdr_session):
+        return HTMLResponse(content=LOGIN_HTML)
+    return HTMLResponse(content=HTML_TEMPLATE.replace("{{CONTACT_NUMBER}}", CONTACT_NUMBER))
 
 
 @app.post("/login")
 def login(username: str = Form(...), password: str = Form(...)):
-    if secrets.compare_digest(username, ADMIN_USER) and secrets.compare_digest(password, ADMIN_PASS):
-        response = RedirectResponse(url="/", status_code=303)
-        token = SESSION_SERIALIZER.dumps({"authenticated": True})
-        response.set_cookie(
-            key=SESSION_COOKIE, value=token, max_age=8 * 60 * 60,
-            httponly=True, secure=os.getenv("COOKIE_SECURE", "false").lower() == "true",
-            samesite="lax", path="/"
+    user_ok = secrets.compare_digest(username.strip(), ADMIN_USER)
+    pass_ok = secrets.compare_digest(password, ADMIN_PASS)
+    if not (user_ok and pass_ok):
+        return HTMLResponse(
+            content="<script>alert('ভুল ইউজারনেম অথবা পাসওয়ার্ড!'); window.location.href='/';</script>",
+            status_code=401
         )
-        return response
-    return HTMLResponse(
-        content="<script>alert('ভুল ইউজারনেম অথবা পাসওয়ার্ড!'); window.location.href='/';</script>",
-        status_code=401
+    token = SESSION_SERIALIZER.dumps({"authenticated": True, "user": ADMIN_USER})
+    response = RedirectResponse(url="/", status_code=303)
+    response.set_cookie(
+        key=SESSION_COOKIE,
+        value=token,
+        max_age=8 * 60 * 60,
+        httponly=True,
+        samesite="lax"
     )
+    return response
 
 
 @app.get("/logout")
 def logout():
     response = RedirectResponse(url="/", status_code=303)
-    response.delete_cookie(key=SESSION_COOKIE, path="/")
+    response.delete_cookie(key=SESSION_COOKIE)
     return response
 
 
-@app.post("/analyze-cdr")
-async def analyze_cdr(file: UploadFile = File(...), session: str = Cookie(default=None, alias=SESSION_COOKIE)):
-    if not valid_session(session):
-        raise HTTPException(status_code=401, detail="সেশন শেষ হয়েছে। আবার লগইন করুন।")
-    filename = file.filename or ""
+@app.post("/api/upload")
+async def api_upload(
+    file: UploadFile = File(...),
+    cdr_session: Optional[str] = Cookie(default=None)
+):
+    if not valid_session(cdr_session):
+        raise HTTPException(status_code=401, detail="সেশন মেয়াদোত্তীর্ণ হয়েছে। পুনরায় লগইন করুন।")
+
+    filename = file.filename or "upload.csv"
     ext = os.path.splitext(filename.lower())[1]
     if ext not in ALLOWED_EXTENSIONS:
-        raise HTTPException(status_code=400, detail="শুধু .xlsx, .xls অথবা .csv ফাইল আপলোড করুন।")
-    contents = await file.read(MAX_UPLOAD_BYTES + 1)
-    if len(contents) > MAX_UPLOAD_BYTES:
-        raise HTTPException(status_code=413, detail=f"ফাইলের সর্বোচ্চ সাইজ {MAX_UPLOAD_BYTES // (1024 * 1024)} MB।")
+        raise HTTPException(status_code=400, detail="শুধু .xlsx, .xls অথবা .csv ফাইল আপলোড করা যাবে।")
+
+    contents = await file.read()
     if not contents:
         raise HTTPException(status_code=400, detail="ফাইলটি খালি।")
+    if len(contents) > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="ফাইলের সাইজ নির্ধারিত সীমা অতিক্রম করেছে।")
+
     try:
         result = process_cdr(contents, filename)
-        return JSONResponse(result)
+        return JSONResponse(content=result)
     except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
-    except Exception:
-        # Keep detailed exception traces out of responses because CDR may contain sensitive data.
-        import logging
-        logging.exception("CDR processing error")
-        raise HTTPException(status_code=500, detail="ফাইল প্রসেস করতে সমস্যা হয়েছে। কলাম ও ফাইল ফরম্যাট পরীক্ষা করুন।")
-
-
-if __name__ == "__main__":
-    import uvicorn
-    uvicorn.run("api:app", host="0.0.0.0", port=int(os.getenv("PORT", "8000")), reload=False)
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail="ফাইল প্রসেস করতে অপ্রত্যাশিত ত্রুটি হয়েছে: " + str(exc)) from exc
