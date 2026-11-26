@@ -657,7 +657,7 @@ HTML_TEMPLATE = """
 
     <div class="container workspace-container">
         <div class="workspace-welcome">
-            <div><span class="section-kicker">WORKSPACE OVERVIEW</span><h1>বিশ্লেষণ ড্যাশবোর্ড</h1><p>CDR ফাইল আপলোড করুন, রেকর্ড বিশ্লেষণ করুন এবং প্রাসঙ্গিক তথ্য খুঁজুন।</p></div>
+            <div><span class="section-kicker">WORKSPACE OVERVIEW</span><h1>বিশ্লেষণ ড্যাশবোর্ড</h1><p>CDR ফাইল আপলোড করুন, রেকর্ড বিশ্লেষণ করুন।</p></div>
             <div class="workspace-chip"><i class="fa-solid fa-lock me-2"></i>লোকাল সেশন <span class="chip-dot"></span></div>
         </div>
 
