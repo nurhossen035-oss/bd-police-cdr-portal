@@ -521,7 +521,7 @@ LOGIN_HTML = """
             <i class="fa-solid fa-shield-halved fa-3x text-primary"></i>
         </div>
         <h3 class="fw-bold text-dark mb-1">CDR সিকিউর পোর্টাল</h3>
-        <p class="text-muted mb-4">লগইন করতে আপনার ইউজারনেম ও পাসওয়ার্ড দিন</p>
+        <p class="text-muted mb-4">লগইন করতে আপনার পাসওয়ার্ড দিন</p>
 
         <form action="/login" method="POST">
             <div class="mb-3 text-start">
